@@ -8,8 +8,8 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&family=Space+Grotesk:wght@500;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
-  <script src="https://ajax.googleapis.com/ajax/libs/angularjs/1.8.3/angular.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <script src="/vendor/angular.min.js"></script>
+  <script src="/vendor/chart.umd.js"></script>
   <script src="app.js"></script>
 </head>
 <body ng-controller="MainController as vm">
@@ -32,7 +32,7 @@
         <h1>Grocery &amp; Sales</h1>
         <p class="login-subtitle">Management System</p>
       </div>
-      <form ng-submit="vm.login()" novalidate>
+      <form ng-if="!vm.needsSetup" ng-submit="vm.login()" novalidate>
         <div>
           <label class="login-label" for="loginUsername">Username</label>
           <div class="login-input-group">
@@ -55,7 +55,38 @@
           <svg ng-if="!vm.loginLoading" viewBox="0 0 24 24"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>
         </button>
       </form>
-      <p class="login-hint">Default credentials: <strong>admin</strong> / <strong>admin123</strong></p>
+      <form ng-if="vm.needsSetup" ng-submit="vm.setupOwner()" novalidate>
+        <p class="login-hint" style="margin-top:0">Welcome! Create the <strong>owner (admin)</strong> account to get started.</p>
+        <div>
+          <label class="login-label" for="setupFullName">Full name</label>
+          <div class="login-input-group">
+            <input id="setupFullName" style="padding-left:1rem" type="text" class="login-input" ng-model="vm.setupForm.fullName" placeholder="e.g. Ramesh Kumar" required>
+          </div>
+        </div>
+        <div>
+          <label class="login-label" for="setupEmail">Email</label>
+          <div class="login-input-group">
+            <input id="setupEmail" style="padding-left:1rem" type="email" class="login-input" ng-model="vm.setupForm.email" placeholder="you@example.com" autocomplete="email" required>
+          </div>
+        </div>
+        <div>
+          <label class="login-label" for="setupUsername">Username</label>
+          <div class="login-input-group">
+            <input id="setupUsername" style="padding-left:1rem" type="text" class="login-input" ng-model="vm.setupForm.username" placeholder="Choose a username" autocomplete="username" required>
+          </div>
+        </div>
+        <div>
+          <label class="login-label" for="setupPassword">Password (min 6 characters)</label>
+          <div class="login-input-group">
+            <input id="setupPassword" style="padding-left:1rem" type="password" class="login-input" ng-model="vm.setupForm.password" placeholder="Choose a password" autocomplete="new-password" required>
+          </div>
+        </div>
+        <div class="login-error" ng-if="vm.loginError" role="alert">{{ vm.loginError }}</div>
+        <button type="submit" ng-disabled="vm.loginLoading" class="login-btn">
+          <span>{{ vm.loginLoading ? 'Creating…' : 'Create Owner Account' }}</span>
+        </button>
+      </form>
+      <p class="login-hint" ng-if="!vm.needsSetup">Staff accounts are created by the store admin.</p>
     </div>
   </div>
 
@@ -330,7 +361,7 @@
       <!-- ════════════════════════════════════════════════ -->
       <section ng-if="vm.section === 'inventory'">
 
-        <div class="grid actions-grid">
+        <div class="grid actions-grid" ng-if="vm.canManager()">
           <!-- Add / Edit Product -->
           <div class="card">
             <div class="card-head">
@@ -438,9 +469,12 @@
                     <span class="pill good" ng-if="p.stockQty > vm.settings.lowStockThreshold">OK</span>
                   </td>
                   <td class="action-cell">
-                    <button class="mini" ng-click="vm.quickRestock(p.id)" aria-label="Quick +1">+1</button>
-                    <button class="mini edit-btn" ng-click="vm.startEditProduct(p)">Edit</button>
-                    <button class="mini secondary" ng-click="vm.deleteProduct(p)">Del</button>
+                    <span ng-if="vm.canManager()">
+                      <button class="mini" ng-click="vm.quickRestock(p.id)" aria-label="Quick +1">+1</button>
+                      <button class="mini edit-btn" ng-click="vm.startEditProduct(p)">Edit</button>
+                      <button class="mini secondary" ng-click="vm.deleteProduct(p)">Del</button>
+                    </span>
+                    <span ng-if="!vm.canManager()" class="muted">View only</span>
                   </td>
                 </tr>
                 <tr ng-if="!vm.getFilteredProducts().length">
@@ -1064,8 +1098,9 @@
           </div>
           <div class="pl-grid" ng-if="vm.plReport">
             <div class="pl-card pl-revenue">
-              <span>Total Revenue</span>
+              <span>Net Revenue</span>
               <strong>{{ vm.formatInr(vm.plReport.revenue) }}</strong>
+              <small class="muted" ng-if="vm.plReport.refunds > 0">after {{ vm.formatInr(vm.plReport.refunds) }} refunds</small>
             </div>
             <div class="pl-card pl-cogs">
               <span>Cost of Goods Sold</span>
@@ -1171,9 +1206,12 @@
             <button ng-click="vm.loadSampleData()" ng-disabled="vm.loading">Load Sample Data</button>
             <button ng-click="vm.exportData()" ng-disabled="vm.loading">Export JSON</button>
             <button class="secondary" ng-click="vm.clearAllData()" ng-disabled="vm.loading">Clear All Data</button>
+            <button class="secondary" ng-click="vm.sendTestEmail()" ng-disabled="vm.loading">Send Test Email</button>
           </div>
           <div style="margin-top:1rem">
-            <label for="importText">Import Data (Paste JSON)</label>
+            <label for="importFile">Import Data (choose an exported .json file, or paste JSON below)</label>
+            <input id="importFile" type="file" accept=".json,application/json"
+              onchange="angular.element(this).scope().vm.readImportFile(this)">
             <textarea id="importText" ng-model="vm.importPayload" rows="4"
               placeholder='{"products":[],"sales":[],"settings":{}}'></textarea>
             <button ng-click="vm.importData()" ng-disabled="vm.loading" style="margin-top:.5rem">Import Data</button>

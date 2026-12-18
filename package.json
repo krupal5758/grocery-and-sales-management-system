@@ -12,11 +12,15 @@
     "node": ">=18.0.0"
   },
   "dependencies": {
+    "angular": "^1.8.3",
     "bcryptjs": "^3.0.3",
+    "chart.js": "^4.4.0",
     "cookie-parser": "^1.4.7",
+    "dotenv": "^16.6.1",
     "express": "^4.19.2",
     "jsonwebtoken": "^9.0.3",
-    "sqlite3": "^5.1.7"
+    "nodemailer": "^10.6.7",
+    "sqlite3": "^6.0.1"
   },
   "keywords": [
     "grocery",

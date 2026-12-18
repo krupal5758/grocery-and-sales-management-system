@@ -59,6 +59,7 @@ function init() {
         total REAL NOT NULL,
         payment_mode TEXT NOT NULL,
         customer_name TEXT,
+        customer_id INTEGER REFERENCES customers(id),
         sold_at TEXT NOT NULL
       )`
     );
