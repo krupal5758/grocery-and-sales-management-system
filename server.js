@@ -1,8 +1,11 @@
+require("dotenv").config({ quiet: true });
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
 const cookieParser = require("cookie-parser");
 const { db, init } = require("./db");
+const tx = require("./dbtx");
+const mailer = require("./mailer");
 const { requireString, requireNonNegativeNumber, requirePositiveInt, ValidationError } = require("./validate");
 const { hashPassword, verifyPassword, generateToken, authenticate, authorize } = require("./auth");
 
@@ -14,6 +17,12 @@ init();
 app.use(express.json({ limit: "1mb" }));
 app.use(cookieParser());
 app.use(express.static(path.join(__dirname, "public")));
+// Frontend libraries are served from node_modules so the app works offline
+// (no CDN needed at the shop counter).
+app.get("/vendor/angular.min.js", (req, res) =>
+  res.sendFile(path.join(__dirname, "node_modules/angular/angular.min.js")));
+app.get("/vendor/chart.umd.js", (req, res) =>
+  res.sendFile(path.join(__dirname, "node_modules/chart.js/dist/chart.umd.js")));
 
 // Request logging middleware
 app.use((req, res, next) => {
@@ -34,6 +43,14 @@ app.get("/api/health", (req, res) => {
 // ══════════════════════════════════════════════════════════════════════════════
 // ── AUTH ROUTES (unprotected) ────────────────────────────────────────────────
 // ══════════════════════════════════════════════════════════════════════════════
+
+// Tells the login screen whether to show "create owner account" (no users yet).
+app.get("/api/auth/setup-status", (req, res) => {
+  db.get(`SELECT COUNT(*) AS cnt FROM users`, [], (err, row) => {
+    if (err) return res.status(500).json({ error: "DB error" });
+    res.json({ needsSetup: row.cnt === 0 });
+  });
+});
 
 app.post("/api/auth/register", (req, res) => {
   try {
@@ -318,11 +335,11 @@ app.delete("/api/products/:id", authenticate, authorize("admin", "manager"), (re
   });
 });
 
-app.put("/api/products/:id/stock", authenticate, (req, res) => {
+app.put("/api/products/:id/stock", authenticate, authorize("admin", "manager"), (req, res) => {
   const id = Number(req.params.id);
   const delta = Number(req.body && req.body.delta);
-  if (!id || Number.isNaN(delta)) {
-    return res.status(400).json({ error: "Invalid input" });
+  if (!id || !Number.isInteger(delta) || delta === 0) {
+    return res.status(400).json({ error: "Delta must be a non-zero whole number" });
   }
 
   db.get(`SELECT id, stock_qty as stockQty FROM products WHERE id = ?`, [id], (err, row) => {
@@ -333,10 +350,11 @@ app.put("/api/products/:id/stock", authenticate, (req, res) => {
 
     const now = new Date().toISOString();
     db.run(
-      `UPDATE products SET stock_qty = ?, updated_at = ? WHERE id = ?`,
-      [nextStock, now, id],
+      `UPDATE products SET stock_qty = ?, updated_at = ? WHERE id = ? AND stock_qty = ?`,
+      [nextStock, now, id, row.stockQty],
       function (updateErr) {
         if (updateErr) return res.status(500).json({ error: "DB error" });
+        if (this.changes === 0) return res.status(409).json({ error: "Stock changed meanwhile, please retry" });
         logAudit("restock", "product", id, `Stock changed by ${delta} → ${nextStock}`, req.user.id);
         res.json({ id, stockQty: nextStock });
       }
@@ -457,105 +475,85 @@ app.get("/api/sales/summary", authenticate, (req, res) => {
   );
 });
 
-app.post("/api/sales", authenticate, (req, res) => {
+app.post("/api/sales", authenticate, async (req, res, next) => {
+  let productId, qty, safeDiscount, safeGst;
   try {
-    const productId = requirePositiveInt(req.body && req.body.productId, "Product");
-    const qty = requirePositiveInt(req.body && req.body.qty, "Quantity");
-    const safeDiscount = requireNonNegativeNumber((req.body && req.body.discount) || 0, "Discount");
-    const safeGst = requireNonNegativeNumber((req.body && req.body.gstPercent) || 0, "GST");
-    const paymentMode = (req.body && req.body.paymentMode) || "Cash";
-    const customerName = (req.body && req.body.customerName) || "";
-    const customerId = (req.body && req.body.customerId) || null;
-
-    db.get(
-      `SELECT id, name, unit, unit_price as unitPrice, stock_qty as stockQty, cost_price as costPrice FROM products WHERE id = ?`,
-      [productId],
-      (err, product) => {
-        if (err) return res.status(500).json({ error: "DB error" });
-        if (!product) return res.status(404).json({ error: "Product not found" });
-        if (product.stockQty < qty) return res.status(400).json({ error: "Insufficient stock" });
-
-        const grossTotal = roundMoney(product.unitPrice * qty);
-        const discountApplied = Math.min(safeDiscount, grossTotal);
-        const taxableTotal = roundMoney(grossTotal - discountApplied);
-        const gstAmount = roundMoney(taxableTotal * safeGst / 100);
-        const total = roundMoney(taxableTotal + gstAmount);
-        const soldAt = new Date().toISOString();
-
-        generateInvoiceNo((invoiceErr, invoiceNo) => {
-          if (invoiceErr) return res.status(500).json({ error: "Failed to generate invoice number" });
-
-          db.run("BEGIN TRANSACTION", (beginErr) => {
-            if (beginErr) return res.status(500).json({ error: "DB error" });
-
-            const now = new Date().toISOString();
-            db.run(
-              `UPDATE products SET stock_qty = stock_qty - ?, updated_at = ? WHERE id = ?`,
-              [qty, now, productId],
-              (updateErr) => {
-                if (updateErr) {
-                  return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-                }
-
-                db.run(
-                  `INSERT INTO sales
-                   (invoice_no, product_id, product_name, unit, qty, unit_price, gross_total, discount,
-                    taxable_total, gst_percent, gst_amount, total, payment_mode, customer_name, customer_id, sold_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                  [invoiceNo, productId, product.name, product.unit, qty, product.unitPrice,
-                   grossTotal, discountApplied, taxableTotal, safeGst, gstAmount, total,
-                   paymentMode, customerName, customerId, soldAt],
-                  function (insertErr) {
-                    if (insertErr) {
-                      return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-                    }
-
-                    const saleId = this.lastID;
-
-                    // Update customer stats if customerId provided
-                    const afterSale = () => {
-                      db.run("COMMIT", (commitErr) => {
-                        if (commitErr) {
-                          return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-                        }
-
-                        logAudit("sale", "sale", saleId, `Invoice ${invoiceNo} — ${product.name} x${qty} = ₹${total}`, req.user.id);
-
-                        // Async: check low stock and send email if configured
-                        checkLowStockAlert(productId);
-
-                        res.status(201).json({
-                          sale: {
-                            id: saleId, invoiceNo, productId, productName: product.name,
-                            unit: product.unit, qty, unitPrice: product.unitPrice,
-                            grossTotal, discount: discountApplied, taxableTotal,
-                            gstPercent: safeGst, gstAmount, total, paymentMode, customerName, customerId, soldAt
-                          },
-                          product: { id: productId, stockQty: product.stockQty - qty }
-                        });
-                      });
-                    };
-
-                    if (customerId) {
-                      db.run(
-                        `UPDATE customers SET total_purchases = total_purchases + ?, visit_count = visit_count + 1 WHERE id = ?`,
-                        [total, customerId],
-                        () => afterSale()
-                      );
-                    } else {
-                      afterSale();
-                    }
-                  }
-                );
-              }
-            );
-          });
-        });
-      }
-    );
+    productId = requirePositiveInt(req.body && req.body.productId, "Product");
+    qty = requirePositiveInt(req.body && req.body.qty, "Quantity");
+    safeDiscount = requireNonNegativeNumber((req.body && req.body.discount) || 0, "Discount");
+    safeGst = requireNonNegativeNumber((req.body && req.body.gstPercent) || 0, "GST");
   } catch (e) {
     if (e instanceof ValidationError) return res.status(400).json({ error: e.message });
-    throw e;
+    return next(e);
+  }
+  const paymentMode = (req.body && req.body.paymentMode) || "Cash";
+  const customerName = (req.body && req.body.customerName) || "";
+  const customerId = (req.body && req.body.customerId) || null;
+
+  try {
+    const result = await tx.transaction(async () => {
+      const product = await tx.get(
+        `SELECT id, name, unit, unit_price as unitPrice, stock_qty as stockQty FROM products WHERE id = ?`,
+        [productId]
+      );
+      if (!product) throw new tx.HttpError(404, "Product not found");
+
+      if (customerId) {
+        const customer = await tx.get(`SELECT id FROM customers WHERE id = ?`, [customerId]);
+        if (!customer) throw new tx.HttpError(404, "Customer not found");
+      }
+
+      const now = new Date().toISOString();
+      // Guarded decrement: never lets stock go below zero, even under concurrency.
+      const upd = await tx.run(
+        `UPDATE products SET stock_qty = stock_qty - ?, updated_at = ? WHERE id = ? AND stock_qty >= ?`,
+        [qty, now, productId, qty]
+      );
+      if (upd.changes === 0) throw new tx.HttpError(400, "Insufficient stock");
+
+      const grossTotal = roundMoney(product.unitPrice * qty);
+      const discountApplied = Math.min(safeDiscount, grossTotal);
+      const taxableTotal = roundMoney(grossTotal - discountApplied);
+      const gstAmount = roundMoney(taxableTotal * safeGst / 100);
+      const total = roundMoney(taxableTotal + gstAmount);
+      const invoiceNo = await tx.nextDocNumber("sales", "invoice_no", "INV", invoiceDateTag(new Date()));
+
+      const ins = await tx.run(
+        `INSERT INTO sales
+         (invoice_no, product_id, product_name, unit, qty, unit_price, gross_total, discount,
+          taxable_total, gst_percent, gst_amount, total, payment_mode, customer_name, customer_id, sold_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [invoiceNo, productId, product.name, product.unit, qty, product.unitPrice,
+         grossTotal, discountApplied, taxableTotal, safeGst, gstAmount, total,
+         paymentMode, customerName, customerId, now]
+      );
+
+      if (customerId) {
+        await tx.run(
+          `UPDATE customers SET total_purchases = total_purchases + ?, visit_count = visit_count + 1 WHERE id = ?`,
+          [total, customerId]
+        );
+      }
+
+      return {
+        sale: {
+          id: ins.lastID, invoiceNo, productId, productName: product.name,
+          unit: product.unit, qty, unitPrice: product.unitPrice,
+          grossTotal, discount: discountApplied, taxableTotal,
+          gstPercent: safeGst, gstAmount, total, paymentMode, customerName, customerId, soldAt: now
+        },
+        product: { id: productId, stockQty: product.stockQty - qty }
+      };
+    });
+
+    const { sale } = result;
+    logAudit("sale", "sale", sale.id, `Invoice ${sale.invoiceNo} — ${sale.productName} x${qty} = ₹${sale.total}`, req.user.id);
+    checkLowStockAlert(productId);
+    res.status(201).json(result);
+  } catch (e) {
+    if (e instanceof tx.HttpError) return res.status(e.status).json({ error: e.message });
+    console.error("[sales] " + e.message);
+    res.status(500).json({ error: "DB error" });
   }
 });
 
@@ -782,72 +780,72 @@ app.get("/api/purchase-orders", authenticate, (req, res) => {
   });
 });
 
-app.post("/api/purchase-orders", authenticate, authorize("admin", "manager"), (req, res) => {
+app.post("/api/purchase-orders", authenticate, authorize("admin", "manager"), async (req, res, next) => {
+  let supplierId, productId, qty, unitCost;
   try {
-    const supplierId = requirePositiveInt(req.body && req.body.supplierId, "Supplier");
-    const productId = requirePositiveInt(req.body && req.body.productId, "Product");
-    const qty = requirePositiveInt(req.body && req.body.qty, "Quantity");
-    const unitCost = requireNonNegativeNumber(req.body && req.body.unitCost, "Unit cost");
-    const totalCost = roundMoney(qty * unitCost);
-    const now = new Date().toISOString();
-
-    generatePONumber((err, poNumber) => {
-      if (err) return res.status(500).json({ error: "Failed to generate PO number" });
-
-      db.run(
-        `INSERT INTO purchase_orders (po_number, supplier_id, product_id, qty, unit_cost, total_cost, status, ordered_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`,
-        [poNumber, supplierId, productId, qty, unitCost, totalCost, now],
-        function (err2) {
-          if (err2) return res.status(500).json({ error: "DB error" });
-          logAudit("create", "purchase_order", this.lastID, `PO ${poNumber} created`, req.user.id);
-          res.status(201).json({ id: this.lastID, poNumber, supplierId, productId, qty, unitCost, totalCost, status: "pending", orderedAt: now });
-        }
-      );
-    });
+    supplierId = requirePositiveInt(req.body && req.body.supplierId, "Supplier");
+    productId = requirePositiveInt(req.body && req.body.productId, "Product");
+    qty = requirePositiveInt(req.body && req.body.qty, "Quantity");
+    unitCost = requireNonNegativeNumber(req.body && req.body.unitCost, "Unit cost");
   } catch (e) {
     if (e instanceof ValidationError) return res.status(400).json({ error: e.message });
-    throw e;
+    return next(e);
+  }
+  const totalCost = roundMoney(qty * unitCost);
+
+  try {
+    const po = await tx.transaction(async () => {
+      const supplier = await tx.get(`SELECT id, is_active FROM suppliers WHERE id = ?`, [supplierId]);
+      if (!supplier || !supplier.is_active) throw new tx.HttpError(404, "Supplier not found");
+      const product = await tx.get(`SELECT id FROM products WHERE id = ?`, [productId]);
+      if (!product) throw new tx.HttpError(404, "Product not found");
+
+      const now = new Date().toISOString();
+      const poNumber = await tx.nextDocNumber("purchase_orders", "po_number", "PO", invoiceDateTag(new Date()));
+      const ins = await tx.run(
+        `INSERT INTO purchase_orders (po_number, supplier_id, product_id, qty, unit_cost, total_cost, status, ordered_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        [poNumber, supplierId, productId, qty, unitCost, totalCost, now]
+      );
+      return { id: ins.lastID, poNumber, supplierId, productId, qty, unitCost, totalCost, status: "pending", orderedAt: now };
+    });
+    logAudit("create", "purchase_order", po.id, `PO ${po.poNumber} created`, req.user.id);
+    res.status(201).json(po);
+  } catch (e) {
+    if (e instanceof tx.HttpError) return res.status(e.status).json({ error: e.message });
+    console.error("[po] " + e.message);
+    res.status(500).json({ error: "DB error" });
   }
 });
 
-app.put("/api/purchase-orders/:id/receive", authenticate, authorize("admin", "manager"), (req, res) => {
+app.put("/api/purchase-orders/:id/receive", authenticate, authorize("admin", "manager"), async (req, res) => {
   const id = Number(req.params.id);
   if (!id) return res.status(400).json({ error: "Invalid id" });
 
-  db.get(`SELECT * FROM purchase_orders WHERE id = ?`, [id], (err, po) => {
-    if (err) return res.status(500).json({ error: "DB error" });
-    if (!po) return res.status(404).json({ error: "PO not found" });
-    if (po.status !== "pending") return res.status(400).json({ error: "PO is already " + po.status });
-
-    const now = new Date().toISOString();
-    db.run("BEGIN TRANSACTION", (beginErr) => {
-      if (beginErr) return res.status(500).json({ error: "DB error" });
-
-      db.run(
-        `UPDATE purchase_orders SET status = 'received', received_at = ? WHERE id = ?`,
-        [now, id],
-        (err2) => {
-          if (err2) return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-
-          // Auto-update product stock and cost price
-          db.run(
-            `UPDATE products SET stock_qty = stock_qty + ?, cost_price = ?, updated_at = ? WHERE id = ?`,
-            [po.qty, po.unit_cost, now, po.product_id],
-            (err3) => {
-              if (err3) return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-
-              db.run("COMMIT", (commitErr) => {
-                if (commitErr) return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-                logAudit("receive", "purchase_order", id, `PO #${po.po_number} received — stock +${po.qty}`, req.user.id);
-                res.json({ ok: true });
-              });
-            }
-          );
-        }
+  try {
+    const po = await tx.transaction(async () => {
+      const po = await tx.get(`SELECT * FROM purchase_orders WHERE id = ?`, [id]);
+      if (!po) throw new tx.HttpError(404, "PO not found");
+      const now = new Date().toISOString();
+      // Status guard in the WHERE clause: a PO can only be received once.
+      const upd = await tx.run(
+        `UPDATE purchase_orders SET status = 'received', received_at = ? WHERE id = ? AND status = 'pending'`,
+        [now, id]
       );
+      if (upd.changes === 0) throw new tx.HttpError(400, "PO is already " + po.status);
+      await tx.run(
+        `UPDATE products SET stock_qty = stock_qty + ?, cost_price = ?, updated_at = ? WHERE id = ?`,
+        [po.qty, po.unit_cost, now, po.product_id]
+      );
+      return po;
     });
-  });
+    logAudit("receive", "purchase_order", id, `PO #${po.po_number} received — stock +${po.qty}`, req.user.id);
+    res.json({ ok: true });
+  } catch (e) {
+    if (e instanceof tx.HttpError) return res.status(e.status).json({ error: e.message });
+    console.error("[po] " + e.message);
+    res.status(500).json({ error: "DB error" });
+  }
 });
 
 app.put("/api/purchase-orders/:id/cancel", authenticate, authorize("admin", "manager"), (req, res) => {
@@ -859,8 +857,9 @@ app.put("/api/purchase-orders/:id/cancel", authenticate, authorize("admin", "man
     if (!po) return res.status(404).json({ error: "PO not found" });
     if (po.status !== "pending") return res.status(400).json({ error: "PO is already " + po.status });
 
-    db.run(`UPDATE purchase_orders SET status = 'cancelled' WHERE id = ?`, [id], function (err2) {
+    db.run(`UPDATE purchase_orders SET status = 'cancelled' WHERE id = ? AND status = 'pending'`, [id], function (err2) {
       if (err2) return res.status(500).json({ error: "DB error" });
+      if (this.changes === 0) return res.status(400).json({ error: "PO is no longer pending" });
       logAudit("cancel", "purchase_order", id, `PO #${po.po_number} cancelled`, req.user.id);
       res.json({ ok: true });
     });
@@ -897,71 +896,69 @@ app.get("/api/returns", authenticate, (req, res) => {
   });
 });
 
-app.post("/api/returns", authenticate, (req, res) => {
+app.post("/api/returns", authenticate, async (req, res, next) => {
+  let saleId, qty, reason;
   try {
-    const saleId = requirePositiveInt(req.body && req.body.saleId, "Sale");
-    const qty = requirePositiveInt(req.body && req.body.qty, "Quantity");
-    const reason = requireString(req.body && req.body.reason, "Reason");
-
-    db.get(
-      `SELECT id, product_id, product_name, qty as saleQty, unit_price, total FROM sales WHERE id = ?`,
-      [saleId],
-      (err, sale) => {
-        if (err) return res.status(500).json({ error: "DB error" });
-        if (!sale) return res.status(404).json({ error: "Sale not found" });
-
-        // Check already returned qty
-        db.get(
-          `SELECT COALESCE(SUM(qty), 0) as returnedQty FROM returns WHERE sale_id = ?`,
-          [saleId],
-          (err2, retRow) => {
-            if (err2) return res.status(500).json({ error: "DB error" });
-            const alreadyReturned = retRow ? retRow.returnedQty : 0;
-            if (alreadyReturned + qty > sale.saleQty) {
-              return res.status(400).json({ error: `Cannot return ${qty} items. Already returned ${alreadyReturned} of ${sale.saleQty}` });
-            }
-
-            const refundAmount = roundMoney(sale.unit_price * qty);
-            const now = new Date().toISOString();
-
-            generateReturnNo((retErr, returnNo) => {
-              if (retErr) return res.status(500).json({ error: "Failed to generate return number" });
-
-              db.run("BEGIN TRANSACTION", (beginErr) => {
-                if (beginErr) return res.status(500).json({ error: "DB error" });
-
-                // Restore stock
-                db.run(
-                  `UPDATE products SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?`,
-                  [qty, now, sale.product_id],
-                  (err3) => {
-                    if (err3) return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-
-                    db.run(
-                      `INSERT INTO returns (return_no, sale_id, product_id, qty, refund_amount, reason, processed_by, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-                      [returnNo, saleId, sale.product_id, qty, refundAmount, reason, req.user.id, now],
-                      function (err4) {
-                        if (err4) return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-
-                        db.run("COMMIT", (commitErr) => {
-                          if (commitErr) return db.run("ROLLBACK", () => res.status(500).json({ error: "DB error" }));
-                          logAudit("return", "return", this.lastID, `Return ${returnNo} — ${sale.product_name} x${qty}, refund ₹${refundAmount}`, req.user.id);
-                          res.status(201).json({ id: this.lastID, returnNo, saleId, productId: sale.product_id, qty, refundAmount, reason, createdAt: now });
-                        });
-                      }
-                    );
-                  }
-                );
-              });
-            });
-          }
-        );
-      }
-    );
+    saleId = requirePositiveInt(req.body && req.body.saleId, "Sale");
+    qty = requirePositiveInt(req.body && req.body.qty, "Quantity");
+    reason = requireString(req.body && req.body.reason, "Reason");
   } catch (e) {
     if (e instanceof ValidationError) return res.status(400).json({ error: e.message });
-    throw e;
+    return next(e);
+  }
+
+  try {
+    const ret = await tx.transaction(async () => {
+      const sale = await tx.get(
+        `SELECT id, product_id, product_name, qty AS saleQty, total, customer_id FROM sales WHERE id = ?`,
+        [saleId]
+      );
+      if (!sale) throw new tx.HttpError(404, "Sale not found");
+
+      const retRow = await tx.get(
+        `SELECT COALESCE(SUM(qty), 0) AS returnedQty, COALESCE(SUM(refund_amount), 0) AS refunded
+         FROM returns WHERE sale_id = ?`,
+        [saleId]
+      );
+      const alreadyReturned = retRow.returnedQty;
+      if (alreadyReturned + qty > sale.saleQty) {
+        throw new tx.HttpError(400, `Cannot return ${qty} items. Already returned ${alreadyReturned} of ${sale.saleQty}`);
+      }
+
+      // Refund what the customer actually paid (after discount, incl. GST),
+      // pro-rata. The last return gets the exact remainder so rounding never
+      // refunds more or less than the invoice total.
+      const isFinal = alreadyReturned + qty === sale.saleQty;
+      const refundAmount = isFinal
+        ? roundMoney(sale.total - retRow.refunded)
+        : roundMoney(sale.total * qty / sale.saleQty);
+
+      const now = new Date().toISOString();
+      const returnNo = await tx.nextDocNumber("returns", "return_no", "RET", invoiceDateTag(new Date()));
+
+      await tx.run(
+        `UPDATE products SET stock_qty = stock_qty + ?, updated_at = ? WHERE id = ?`,
+        [qty, now, sale.product_id]
+      );
+      const ins = await tx.run(
+        `INSERT INTO returns (return_no, sale_id, product_id, qty, refund_amount, reason, processed_by, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        [returnNo, saleId, sale.product_id, qty, refundAmount, reason, req.user.id, now]
+      );
+      if (sale.customer_id) {
+        await tx.run(
+          `UPDATE customers SET total_purchases = MAX(0, total_purchases - ?) WHERE id = ?`,
+          [refundAmount, sale.customer_id]
+        );
+      }
+      return { id: ins.lastID, returnNo, saleId, productId: sale.product_id, productName: sale.product_name, qty, refundAmount, reason, createdAt: now };
+    });
+    logAudit("return", "return", ret.id, `Return ${ret.returnNo} — ${ret.productName} x${qty}, refund ₹${ret.refundAmount}`, req.user.id);
+    res.status(201).json(ret);
+  } catch (e) {
+    if (e instanceof tx.HttpError) return res.status(e.status).json({ error: e.message });
+    console.error("[returns] " + e.message);
+    res.status(500).json({ error: "DB error" });
   }
 });
 
@@ -1135,62 +1132,52 @@ app.get("/api/reports/top-products", authenticate, (req, res) => {
   );
 });
 
-app.get("/api/reports/profit-loss", authenticate, (req, res) => {
+app.get("/api/reports/profit-loss", authenticate, async (req, res) => {
   const from = req.query.from || null;
   const to = req.query.to || null;
 
-  let salesWhere = [];
-  let salesParams = [];
-  let expWhere = [];
-  let expParams = [];
+  const range = (col, toSuffix) => {
+    const where = [];
+    const params = [];
+    if (from) { where.push(`${col} >= ?`); params.push(from); }
+    if (to) { where.push(`${col} <= ?`); params.push(to + toSuffix); }
+    return { where: where.length ? "WHERE " + where.join(" AND ") : "", params };
+  };
+  const sr = range("s.sold_at", "T23:59:59.999Z");
+  const rr = range("r.created_at", "T23:59:59.999Z");
+  const er = range("expense_date", "");
 
-  if (from) {
-    salesWhere.push("sold_at >= ?"); salesParams.push(from);
-    expWhere.push("expense_date >= ?"); expParams.push(from);
+  try {
+    const [salesRow, returnsRow, expRow] = await Promise.all([
+      tx.get(
+        `SELECT COALESCE(SUM(s.total), 0) AS revenue,
+                COALESCE(SUM(s.qty * COALESCE(p.cost_price, 0)), 0) AS cogs
+         FROM sales s LEFT JOIN products p ON s.product_id = p.id ${sr.where}`,
+        sr.params
+      ),
+      tx.get(
+        `SELECT COALESCE(SUM(r.refund_amount), 0) AS refunds,
+                COALESCE(SUM(r.qty * COALESCE(p.cost_price, 0)), 0) AS returnedCost
+         FROM returns r LEFT JOIN products p ON r.product_id = p.id ${rr.where}`,
+        rr.params
+      ),
+      tx.get(`SELECT COALESCE(SUM(amount), 0) AS totalExpenses FROM expenses ${er.where}`, er.params),
+    ]);
+
+    // Returned goods go back on the shelf: refunds come off revenue and their cost comes off COGS.
+    const grossSales = roundMoney(salesRow.revenue);
+    const refunds = roundMoney(returnsRow.refunds);
+    const revenue = roundMoney(grossSales - refunds);
+    const cogs = roundMoney(salesRow.cogs - returnsRow.returnedCost);
+    const expenses = roundMoney(expRow.totalExpenses);
+    const grossProfit = roundMoney(revenue - cogs);
+    const netProfit = roundMoney(grossProfit - expenses);
+
+    res.json({ grossSales, refunds, revenue, cogs, grossProfit, expenses, netProfit });
+  } catch (e) {
+    console.error("[p&l] " + e.message);
+    res.status(500).json({ error: "DB error" });
   }
-  if (to) {
-    salesWhere.push("sold_at <= ?"); salesParams.push(to + "T23:59:59.999Z");
-    expWhere.push("expense_date <= ?"); expParams.push(to);
-  }
-
-  const sw = salesWhere.length ? "WHERE " + salesWhere.join(" AND ") : "";
-  const ew = expWhere.length ? "WHERE " + expWhere.join(" AND ") : "";
-
-  db.get(
-    `SELECT COALESCE(ROUND(SUM(total), 2), 0) as revenue,
-            COALESCE(ROUND(SUM(qty * unit_price), 2), 0) as grossRevenue
-     FROM sales ${sw}`,
-    salesParams,
-    (err, salesRow) => {
-      if (err) return res.status(500).json({ error: "DB error" });
-
-      // Calculate COGS using cost_price from products
-      db.get(
-        `SELECT COALESCE(ROUND(SUM(s.qty * COALESCE(p.cost_price, 0)), 2), 0) as cogs
-         FROM sales s LEFT JOIN products p ON s.product_id = p.id ${sw ? sw.replace("sold_at", "s.sold_at") : ""}`,
-        salesParams,
-        (err2, cogsRow) => {
-          if (err2) return res.status(500).json({ error: "DB error" });
-
-          db.get(
-            `SELECT COALESCE(ROUND(SUM(amount), 2), 0) as totalExpenses FROM expenses ${ew}`,
-            expParams,
-            (err3, expRow) => {
-              if (err3) return res.status(500).json({ error: "DB error" });
-
-              const revenue = salesRow ? salesRow.revenue : 0;
-              const cogs = cogsRow ? cogsRow.cogs : 0;
-              const expenses = expRow ? expRow.totalExpenses : 0;
-              const grossProfit = roundMoney(revenue - cogs);
-              const netProfit = roundMoney(grossProfit - expenses);
-
-              res.json({ revenue, cogs, grossProfit, expenses, netProfit });
-            }
-          );
-        }
-      );
-    }
-  );
 });
 
 app.get("/api/reports/monthly-revenue", authenticate, (req, res) => {
@@ -1247,199 +1234,294 @@ function requireConfirmHeader(req, res) {
   return true;
 }
 
-app.post("/api/seed", authenticate, authorize("admin"), (req, res) => {
+const DATA_TABLES = ["returns", "sales", "purchase_orders", "expenses", "products", "customers", "suppliers"];
+
+async function wipeData() {
+  for (const t of DATA_TABLES) await tx.run(`DELETE FROM ${t}`);
+  await tx.run(
+    `UPDATE settings SET store_name = 'My Grocery Store', store_phone = '', store_address = '',
+     gst_percent = 5, low_stock_threshold = 5 WHERE id = 1`
+  );
+}
+
+app.post("/api/seed", authenticate, authorize("admin"), async (req, res) => {
   if (!requireConfirmHeader(req, res)) return;
 
   const now = new Date().toISOString();
+  const today = now.split("T")[0];
   const tag = invoiceDateTag(new Date());
 
-  db.serialize(() => {
-    db.run("DELETE FROM returns");
-    db.run("DELETE FROM sales");
-    db.run("DELETE FROM purchase_orders");
-    db.run("DELETE FROM expenses");
-    db.run("DELETE FROM products");
-    db.run("DELETE FROM customers");
-    db.run("DELETE FROM suppliers");
-    db.run(
-      `UPDATE settings SET store_name = 'My Grocery Store', store_phone = '', store_address = '',
-        gst_percent = 5, low_stock_threshold = 5 WHERE id = 1`
-    );
+  try {
+    await tx.transaction(async () => {
+      await wipeData();
 
-    // Sample suppliers
-    db.run(
-      `INSERT INTO suppliers (name, contact_person, phone, email, address, gst_number, is_active, created_at) VALUES
-       ('Agro Fresh Distributors', 'Ramesh Kumar', '9876543210', 'ramesh@agrofresh.com', 'Grain Market, Delhi', '07AAACG1234A1Z5', 1, ?),
-       ('Premium Oils Pvt Ltd', 'Suresh Patel', '9876543211', 'suresh@premiumoils.com', 'Industrial Area, Mumbai', '27AABCP5678B1Z9', 1, ?)`,
-      [now, now]
-    );
-
-    // Sample products with cost_price and supplier
-    db.run(
-      `INSERT INTO products (name, category, unit, unit_price, cost_price, stock_qty, supplier_id, barcode, created_at, updated_at) VALUES
-       ('Basmati Rice', 'Grains', 'kg', 120, 85, 42, 1, '8901234560013', ?, ?),
-       ('Sunflower Oil', 'Oils', 'ltr', 165, 120, 18, 2, '8901234560020', ?, ?),
-       ('Toor Dal', 'Pulses', 'kg', 145, 100, 9, 1, '8901234560037', ?, ?),
-       ('Sugar', 'Essentials', 'kg', 48, 35, 24, 1, '8901234560044', ?, ?)`,
-      [now, now, now, now, now, now, now, now]
-    );
-
-    // Sample customers
-    db.run(
-      `INSERT INTO customers (name, phone, email, address, total_purchases, visit_count, created_at) VALUES
-       ('Rahul Sharma', '9988776655', 'rahul@email.com', '12 MG Road, Bangalore', 367.5, 1, ?),
-       ('Priya Singh', '8877665544', 'priya@email.com', '45 Park Street, Kolkata', 0, 0, ?)`,
-      [now, now]
-    );
-
-    db.run(
-      `INSERT INTO sales
-       (invoice_no, product_id, product_name, unit, qty, unit_price, gross_total, discount,
-        taxable_total, gst_percent, gst_amount, total, payment_mode, customer_name, customer_id, sold_at)
-       VALUES (?, 1, 'Basmati Rice', 'kg', 3, 120, 360, 10, 350, 5, 17.5, 367.5, 'UPI', 'Rahul Sharma', 1, ?),
-              (?, 3, 'Toor Dal', 'kg', 2, 145, 290, 0, 290, 5, 14.5, 304.5, 'Cash', '', NULL, ?)`,
-      [`INV-${tag}-0001`, now, `INV-${tag}-0002`, now]
-    );
-  });
+      // Explicit ids so the sample rows link up no matter how many times seed runs.
+      await tx.run(
+        `INSERT INTO suppliers (id, name, contact_person, phone, email, address, gst_number, is_active, created_at) VALUES
+         (1, 'Agro Fresh Distributors', 'Ramesh Kumar', '9876543210', 'ramesh@agrofresh.com', 'Grain Market, Delhi', '07AAACG1234A1Z5', 1, ?),
+         (2, 'Premium Oils Pvt Ltd', 'Suresh Patel', '9876543211', 'suresh@premiumoils.com', 'Industrial Area, Mumbai', '27AABCP5678B1Z9', 1, ?)`,
+        [now, now]
+      );
+      await tx.run(
+        `INSERT INTO products (id, name, category, unit, unit_price, cost_price, stock_qty, supplier_id, barcode, created_at, updated_at) VALUES
+         (1, 'Basmati Rice', 'Grains', 'kg', 120, 85, 42, 1, '8901234560013', ?, ?),
+         (2, 'Sunflower Oil', 'Oils', 'ltr', 165, 120, 18, 2, '8901234560020', ?, ?),
+         (3, 'Toor Dal', 'Pulses', 'kg', 145, 100, 4, 1, '8901234560037', ?, ?),
+         (4, 'Sugar', 'Essentials', 'kg', 48, 35, 24, 1, '8901234560044', ?, ?),
+         (5, 'Amul Butter 500g', 'Dairy', 'pcs', 275, 240, 12, NULL, '8901234560051', ?, ?),
+         (6, 'Tata Salt', 'Essentials', 'pcs', 28, 22, 3, NULL, '8901234560068', ?, ?)`,
+        Array(12).fill(now)
+      );
+      await tx.run(
+        `INSERT INTO customers (id, name, phone, email, address, total_purchases, visit_count, created_at) VALUES
+         (1, 'Rahul Sharma', '9988776655', 'rahul@email.com', '12 MG Road, Bangalore', 367.5, 1, ?),
+         (2, 'Priya Singh', '8877665544', 'priya@email.com', '45 Park Street, Kolkata', 0, 0, ?)`,
+        [now, now]
+      );
+      await tx.run(
+        `INSERT INTO sales
+         (id, invoice_no, product_id, product_name, unit, qty, unit_price, gross_total, discount,
+          taxable_total, gst_percent, gst_amount, total, payment_mode, customer_name, customer_id, sold_at)
+         VALUES (1, ?, 1, 'Basmati Rice', 'kg', 3, 120, 360, 10, 350, 5, 17.5, 367.5, 'UPI', 'Rahul Sharma', 1, ?),
+                (2, ?, 3, 'Toor Dal', 'kg', 2, 145, 290, 0, 290, 5, 14.5, 304.5, 'Cash', '', NULL, ?)`,
+        [`INV-${tag}-0001`, now, `INV-${tag}-0002`, now]
+      );
+      await tx.run(
+        `INSERT INTO purchase_orders (id, po_number, supplier_id, product_id, qty, unit_cost, total_cost, status, ordered_at)
+         VALUES (1, ?, 1, 3, 20, 100, 2000, 'pending', ?)`,
+        [`PO-${tag}-0001`, now]
+      );
+      await tx.run(
+        `INSERT INTO expenses (id, category, description, amount, payment_mode, expense_date, created_by, created_at)
+         VALUES (1, 'Rent', 'Monthly shop rent', 8000, 'UPI', ?, NULL, ?),
+                (2, 'Electricity', 'Light bill', 1200, 'Cash', ?, NULL, ?)`,
+        [today, now, today, now]
+      );
+    });
+  } catch (e) {
+    console.error("[seed] " + e.message);
+    return res.status(500).json({ error: "Failed to load sample data" });
+  }
 
   logAudit("seed", "system", null, "Sample data loaded", req.user.id);
   res.json({ ok: true });
 });
 
-app.get("/api/export", authenticate, authorize("admin"), (req, res) => {
-  const payload = { exportedAt: new Date().toISOString(), products: [], sales: [], customers: [], suppliers: [], expenses: [], settings: {} };
+// Builds the full backup payload. Used by both /api/export and file backups so
+// the two formats are identical and both can be fed back into /api/import.
+async function buildExportPayload() {
+  const [products, sales, customers, suppliers, expenses, purchaseOrders, returns, settings] = await Promise.all([
+    tx.all(`SELECT id, name, category, unit, unit_price as unitPrice, cost_price as costPrice,
+                   stock_qty as stockQty, barcode, supplier_id as supplierId,
+                   created_at as createdAt, updated_at as updatedAt
+            FROM products ORDER BY id`),
+    tx.all(`SELECT id, invoice_no as invoiceNo, product_id as productId, product_name as productName,
+                   unit, qty, unit_price as unitPrice, gross_total as grossTotal, discount,
+                   taxable_total as taxableTotal, gst_percent as gstPercent, gst_amount as gstAmount,
+                   total, payment_mode as paymentMode, customer_name as customerName,
+                   customer_id as customerId, sold_at as soldAt
+            FROM sales ORDER BY id`),
+    tx.all(`SELECT id, name, phone, email, address, total_purchases as totalPurchases,
+                   visit_count as visitCount, created_at as createdAt
+            FROM customers ORDER BY id`),
+    tx.all(`SELECT id, name, contact_person as contactPerson, phone, email, address,
+                   gst_number as gstNumber, is_active as isActive, created_at as createdAt
+            FROM suppliers ORDER BY id`),
+    tx.all(`SELECT id, category, description, amount, payment_mode as paymentMode,
+                   expense_date as expenseDate, created_at as createdAt
+            FROM expenses ORDER BY id`),
+    tx.all(`SELECT id, po_number as poNumber, supplier_id as supplierId, product_id as productId,
+                   qty, unit_cost as unitCost, total_cost as totalCost, status,
+                   ordered_at as orderedAt, received_at as receivedAt
+            FROM purchase_orders ORDER BY id`),
+    tx.all(`SELECT id, return_no as returnNo, sale_id as saleId, product_id as productId, qty,
+                   refund_amount as refundAmount, reason, created_at as createdAt
+            FROM returns ORDER BY id`),
+    tx.get(`SELECT store_name as storeName, store_phone as storePhone, store_address as storeAddress,
+                   gst_percent as gstPercent, low_stock_threshold as lowStockThreshold
+            FROM settings WHERE id = 1`),
+  ]);
+  return {
+    format: "grocery-sales-backup",
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    products, sales, customers, suppliers, expenses, purchaseOrders, returns, settings,
+  };
+}
 
-  db.serialize(() => {
-    db.all(
-      `SELECT id, name, category, unit, unit_price as unitPrice, cost_price as costPrice,
-              stock_qty as stockQty, barcode, supplier_id as supplierId, created_at as createdAt
-       FROM products ORDER BY id`,
-      [],
-      (err, products) => {
-        if (err) return res.status(500).json({ error: "DB error" });
-        payload.products = products;
-        db.all(
-          `SELECT id, invoice_no as invoiceNo, product_id as productId, product_name as productName,
-                  unit, qty, unit_price as unitPrice, gross_total as grossTotal, discount,
-                  taxable_total as taxableTotal, gst_percent as gstPercent, gst_amount as gstAmount,
-                  total, payment_mode as paymentMode, customer_name as customerName,
-                  customer_id as customerId, sold_at as soldAt
-           FROM sales ORDER BY id`,
-          [],
-          (err2, sales) => {
-            if (err2) return res.status(500).json({ error: "DB error" });
-            payload.sales = sales;
-            db.all(`SELECT * FROM customers ORDER BY id`, [], (err3, customers) => {
-              if (err3) return res.status(500).json({ error: "DB error" });
-              payload.customers = customers;
-              db.all(`SELECT * FROM suppliers ORDER BY id`, [], (err4, suppliers) => {
-                if (err4) return res.status(500).json({ error: "DB error" });
-                payload.suppliers = suppliers;
-                db.all(`SELECT * FROM expenses ORDER BY id`, [], (err5, expenses) => {
-                  if (err5) return res.status(500).json({ error: "DB error" });
-                  payload.expenses = expenses;
-                  db.get(
-                    `SELECT store_name as storeName, store_phone as storePhone, store_address as storeAddress,
-                            gst_percent as gstPercent, low_stock_threshold as lowStockThreshold
-                     FROM settings WHERE id = 1`,
-                    [],
-                    (err6, settings) => {
-                      if (err6) return res.status(500).json({ error: "DB error" });
-                      payload.settings = settings;
-                      res.json(payload);
-                    }
-                  );
-                });
-              });
-            });
-          }
-        );
-      }
-    );
-  });
+app.get("/api/export", authenticate, authorize("admin"), async (req, res) => {
+  try {
+    res.json(await buildExportPayload());
+  } catch (e) {
+    console.error("[export] " + e.message);
+    res.status(500).json({ error: "DB error" });
+  }
 });
 
-app.post("/api/import", authenticate, authorize("admin"), (req, res) => {
+// Reads a field by its camelCase name, falling back to snake_case so older
+// backups (which used SELECT *) still import.
+function pick(obj, camel, fallback) {
+  if (obj[camel] !== undefined && obj[camel] !== null) return obj[camel];
+  const snake = camel.replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
+  if (obj[snake] !== undefined && obj[snake] !== null) return obj[snake];
+  return fallback;
+}
+
+app.post("/api/import", authenticate, authorize("admin"), async (req, res) => {
   if (!requireConfirmHeader(req, res)) return;
 
   const payload = req.body || {};
-  const products = Array.isArray(payload.products) ? payload.products : [];
-  const sales = Array.isArray(payload.sales) ? payload.sales : [];
+  const list = (key, alt) => (Array.isArray(payload[key]) ? payload[key] : Array.isArray(payload[alt]) ? payload[alt] : []);
+  const products = list("products");
+  const sales = list("sales");
+  const customers = list("customers");
+  const suppliers = list("suppliers");
+  const expenses = list("expenses");
+  const purchaseOrders = list("purchaseOrders", "purchase_orders");
+  const returns = list("returns");
   const settings = payload.settings || {};
 
-  db.serialize(() => {
-    db.run("DELETE FROM returns");
-    db.run("DELETE FROM sales");
-    db.run("DELETE FROM purchase_orders");
-    db.run("DELETE FROM expenses");
-    db.run("DELETE FROM products");
-    db.run("DELETE FROM customers");
-    db.run("DELETE FROM suppliers");
+  if (!products.length && !sales.length && !customers.length && !suppliers.length) {
+    return res.status(400).json({ error: "Backup file has no data to import" });
+  }
 
-    const stmt = db.prepare(
-      `INSERT INTO products (name, category, unit, unit_price, stock_qty, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
-    );
-    products.forEach((p) => {
-      if (!p || !p.name) return;
-      stmt.run(p.name, p.category || "General", p.unit || "pcs",
-               p.unitPrice || 0, p.stockQty || 0,
-               p.createdAt || new Date().toISOString(),
-               p.createdAt || new Date().toISOString());
-    });
-    stmt.finalize();
+  const nowIso = new Date().toISOString();
+  const counts = { suppliers: 0, products: 0, customers: 0, sales: 0, purchaseOrders: 0, returns: 0, expenses: 0, skipped: 0 };
 
-    const salesStmt = db.prepare(
-      `INSERT INTO sales
-       (invoice_no, product_id, product_name, unit, qty, unit_price, gross_total, discount,
-        taxable_total, gst_percent, gst_amount, total, payment_mode, customer_name, sold_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    );
-    sales.forEach((s, idx) => {
-      if (!s || !s.productName || !s.qty) return;
-      salesStmt.run(
-        s.invoiceNo || `INV-${invoiceDateTag(s.soldAt || new Date())}-${String(idx + 1).padStart(4, "0")}`,
-        s.productId || 0, s.productName, s.unit || "pcs", s.qty || 0,
-        s.unitPrice || 0, s.grossTotal || 0, s.discount || 0,
-        s.taxableTotal || 0, s.gstPercent || 0, s.gstAmount || 0,
-        s.total || 0, s.paymentMode || "Cash", s.customerName || "",
-        s.soldAt || new Date().toISOString()
+  try {
+    await tx.transaction(async () => {
+      for (const t of DATA_TABLES) await tx.run(`DELETE FROM ${t}`);
+
+      const supplierIds = new Set();
+      for (const s of suppliers) {
+        if (!s || !s.name) { counts.skipped++; continue; }
+        const r = await tx.run(
+          `INSERT INTO suppliers (id, name, contact_person, phone, email, address, gst_number, is_active, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [pick(s, "id", null), s.name, pick(s, "contactPerson", ""), s.phone || "", s.email || "", s.address || "",
+           pick(s, "gstNumber", ""), pick(s, "isActive", 1) ? 1 : 0, pick(s, "createdAt", nowIso)]
+        );
+        supplierIds.add(pick(s, "id", r.lastID)); counts.suppliers++;
+      }
+
+      const productIds = new Set();
+      for (const p of products) {
+        if (!p || !p.name) { counts.skipped++; continue; }
+        const supplierId = pick(p, "supplierId", null);
+        const r = await tx.run(
+          `INSERT INTO products (id, name, category, unit, unit_price, stock_qty, barcode, cost_price, supplier_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [pick(p, "id", null), p.name, p.category || "General", p.unit || "pcs",
+           Number(pick(p, "unitPrice", 0)), Math.max(0, Number(pick(p, "stockQty", 0))),
+           p.barcode || null, Number(pick(p, "costPrice", 0)),
+           supplierIds.has(supplierId) ? supplierId : null,
+           pick(p, "createdAt", nowIso), pick(p, "updatedAt", nowIso)]
+        );
+        productIds.add(pick(p, "id", r.lastID)); counts.products++;
+      }
+
+      const customerIds = new Set();
+      for (const c of customers) {
+        if (!c || !c.name) { counts.skipped++; continue; }
+        const r = await tx.run(
+          `INSERT INTO customers (id, name, phone, email, address, total_purchases, visit_count, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          [pick(c, "id", null), c.name, c.phone || null, c.email || null, c.address || null,
+           Number(pick(c, "totalPurchases", 0)), Number(pick(c, "visitCount", 0)), pick(c, "createdAt", nowIso)]
+        );
+        customerIds.add(pick(c, "id", r.lastID)); counts.customers++;
+      }
+
+      const saleIds = new Set();
+      for (const [idx, s] of sales.entries()) {
+        const productId = pick(s, "productId", null);
+        // A sale must point at a real product (foreign key). Skip orphans rather than fail the whole import.
+        if (!s || !pick(s, "productName", null) || !s.qty || !productIds.has(productId)) { counts.skipped++; continue; }
+        const customerId = pick(s, "customerId", null);
+        const soldAt = pick(s, "soldAt", nowIso);
+        const r = await tx.run(
+          `INSERT INTO sales
+           (id, invoice_no, product_id, product_name, unit, qty, unit_price, gross_total, discount,
+            taxable_total, gst_percent, gst_amount, total, payment_mode, customer_name, customer_id, sold_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [pick(s, "id", null),
+           pick(s, "invoiceNo", `INV-${invoiceDateTag(soldAt)}-I${String(idx + 1).padStart(4, "0")}`),
+           productId, pick(s, "productName"), s.unit || "pcs", s.qty,
+           Number(pick(s, "unitPrice", 0)), Number(pick(s, "grossTotal", 0)), Number(s.discount || 0),
+           Number(pick(s, "taxableTotal", 0)), Number(pick(s, "gstPercent", 0)), Number(pick(s, "gstAmount", 0)),
+           Number(s.total || 0), pick(s, "paymentMode", "Cash"), pick(s, "customerName", ""),
+           customerIds.has(customerId) ? customerId : null, soldAt]
+        );
+        saleIds.add(pick(s, "id", r.lastID)); counts.sales++;
+      }
+
+      for (const po of purchaseOrders) {
+        const supplierId = pick(po, "supplierId", null);
+        const productId = pick(po, "productId", null);
+        if (!po || !supplierIds.has(supplierId) || !productIds.has(productId)) { counts.skipped++; continue; }
+        const status = ["pending", "received", "cancelled"].includes(po.status) ? po.status : "pending";
+        await tx.run(
+          `INSERT INTO purchase_orders (id, po_number, supplier_id, product_id, qty, unit_cost, total_cost, status, ordered_at, received_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [pick(po, "id", null), pick(po, "poNumber", `PO-IMPORT-${counts.purchaseOrders + 1}`), supplierId, productId,
+           po.qty || 0, Number(pick(po, "unitCost", 0)), Number(pick(po, "totalCost", 0)), status,
+           pick(po, "orderedAt", nowIso), pick(po, "receivedAt", null)]
+        );
+        counts.purchaseOrders++;
+      }
+
+      for (const r of returns) {
+        const saleId = pick(r, "saleId", null);
+        const productId = pick(r, "productId", null);
+        if (!r || !saleIds.has(saleId) || !productIds.has(productId)) { counts.skipped++; continue; }
+        await tx.run(
+          `INSERT INTO returns (id, return_no, sale_id, product_id, qty, refund_amount, reason, processed_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
+          [pick(r, "id", null), pick(r, "returnNo", `RET-IMPORT-${counts.returns + 1}`), saleId, productId,
+           r.qty || 0, Number(pick(r, "refundAmount", 0)), r.reason || "Imported", pick(r, "createdAt", nowIso)]
+        );
+        counts.returns++;
+      }
+
+      for (const e of expenses) {
+        if (!e || !e.category || !(Number(e.amount) > 0)) { counts.skipped++; continue; }
+        await tx.run(
+          `INSERT INTO expenses (id, category, description, amount, payment_mode, expense_date, created_by, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, NULL, ?)`,
+          [pick(e, "id", null), e.category, e.description || "", Number(e.amount), pick(e, "paymentMode", "Cash"),
+           pick(e, "expenseDate", nowIso.split("T")[0]), pick(e, "createdAt", nowIso)]
+        );
+        counts.expenses++;
+      }
+
+      await tx.run(
+        `UPDATE settings SET store_name = ?, store_phone = ?, store_address = ?,
+         gst_percent = ?, low_stock_threshold = ? WHERE id = 1`,
+        [pick(settings, "storeName", "My Grocery Store"), pick(settings, "storePhone", ""),
+         pick(settings, "storeAddress", ""), Number(pick(settings, "gstPercent", 0)),
+         Number(pick(settings, "lowStockThreshold", 5))]
       );
     });
-    salesStmt.finalize();
+  } catch (e) {
+    console.error("[import] " + e.message);
+    // Transaction rolled back: the existing data is untouched.
+    return res.status(400).json({ error: "Import failed, nothing was changed: " + e.message });
+  }
 
-    db.run(
-      `UPDATE settings SET store_name = ?, store_phone = ?, store_address = ?,
-       gst_percent = ?, low_stock_threshold = ? WHERE id = 1`,
-      [
-        settings.storeName || "My Grocery Store", settings.storePhone || "",
-        settings.storeAddress || "", Number(settings.gstPercent || 0),
-        Number(settings.lowStockThreshold || 5)
-      ]
-    );
-  });
-
-  logAudit("import", "system", null, `Imported ${products.length} products, ${sales.length} sales`, req.user.id);
-  res.json({ ok: true });
+  logAudit("import", "system", null,
+    `Imported ${counts.products} products, ${counts.sales} sales, ${counts.customers} customers, ${counts.suppliers} suppliers (${counts.skipped} skipped)`,
+    req.user.id);
+  res.json({ ok: true, counts });
 });
 
-app.delete("/api/clear", authenticate, authorize("admin"), (req, res) => {
+app.delete("/api/clear", authenticate, authorize("admin"), async (req, res) => {
   if (!requireConfirmHeader(req, res)) return;
-
-  db.serialize(() => {
-    db.run("DELETE FROM returns");
-    db.run("DELETE FROM sales");
-    db.run("DELETE FROM purchase_orders");
-    db.run("DELETE FROM expenses");
-    db.run("DELETE FROM products");
-    db.run("DELETE FROM customers");
-    db.run("DELETE FROM suppliers");
-    db.run(
-      `UPDATE settings SET store_name = 'My Grocery Store', store_phone = '', store_address = '',
-       gst_percent = 5, low_stock_threshold = 5 WHERE id = 1`
-    );
-  });
-
+  try {
+    await tx.transaction(wipeData);
+  } catch (e) {
+    console.error("[clear] " + e.message);
+    return res.status(500).json({ error: "Failed to clear data" });
+  }
   logAudit("clear", "system", null, "All data cleared", req.user.id);
   res.json({ ok: true });
 });
@@ -1467,46 +1549,23 @@ app.get("/api/backups", authenticate, authorize("admin"), (req, res) => {
 app.post("/api/backups", authenticate, authorize("admin"), (req, res) => {
   if (!fs.existsSync(BACKUP_DIR)) fs.mkdirSync(BACKUP_DIR, { recursive: true });
 
-  // Build payload same as export
-  const payload = { exportedAt: new Date().toISOString(), products: [], sales: [], customers: [], suppliers: [], expenses: [], settings: {} };
+  buildExportPayload().then((payload) => {
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const filename = `backup-${timestamp}.json`;
+    fs.writeFileSync(path.join(BACKUP_DIR, filename), JSON.stringify(payload, null, 2));
 
-  db.all(`SELECT * FROM products ORDER BY id`, [], (err, products) => {
-    if (err) return res.status(500).json({ error: "DB error" });
-    payload.products = products;
-    db.all(`SELECT * FROM sales ORDER BY id`, [], (err2, sales) => {
-      if (err2) return res.status(500).json({ error: "DB error" });
-      payload.sales = sales;
-      db.all(`SELECT * FROM customers ORDER BY id`, [], (err3, customers) => {
-        if (err3) return res.status(500).json({ error: "DB error" });
-        payload.customers = customers;
-        db.all(`SELECT * FROM suppliers ORDER BY id`, [], (err4, suppliers) => {
-          if (err4) return res.status(500).json({ error: "DB error" });
-          payload.suppliers = suppliers;
-          db.all(`SELECT * FROM expenses ORDER BY id`, [], (err5, expenses) => {
-            if (err5) return res.status(500).json({ error: "DB error" });
-            payload.expenses = expenses;
-            db.get(`SELECT * FROM settings WHERE id = 1`, [], (err6, settings) => {
-              if (err6) return res.status(500).json({ error: "DB error" });
-              payload.settings = settings;
+    // Keep only last 7 backups
+    const allBackups = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".json")).sort();
+    while (allBackups.length > 7) {
+      const oldest = allBackups.shift();
+      fs.unlinkSync(path.join(BACKUP_DIR, oldest));
+    }
 
-              const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-              const filename = `backup-${timestamp}.json`;
-              fs.writeFileSync(path.join(BACKUP_DIR, filename), JSON.stringify(payload, null, 2));
-
-              // Keep only last 7 backups
-              const allBackups = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith(".json")).sort();
-              while (allBackups.length > 7) {
-                const oldest = allBackups.shift();
-                fs.unlinkSync(path.join(BACKUP_DIR, oldest));
-              }
-
-              logAudit("backup", "system", null, `Backup created: ${filename}`, req.user.id);
-              res.status(201).json({ filename, size: fs.statSync(path.join(BACKUP_DIR, filename)).size });
-            });
-          });
-        });
-      });
-    });
+    logAudit("backup", "system", null, `Backup created: ${filename}`, req.user.id);
+    res.status(201).json({ filename, size: fs.statSync(path.join(BACKUP_DIR, filename)).size });
+  }).catch((e) => {
+    console.error("[backup] " + e.message);
+    res.status(500).json({ error: "Backup failed" });
   });
 });
 
@@ -1526,15 +1585,13 @@ app.get("/api/backups/:filename", authenticate, authorize("admin"), (req, res) =
 // ══════════════════════════════════════════════════════════════════════════════
 
 app.post("/api/settings/test-email", authenticate, authorize("admin"), (req, res) => {
-  try {
-    const mailer = require("./mailer");
-    mailer.sendTestEmail((err, info) => {
-      if (err) return res.status(500).json({ error: "Email failed: " + err.message });
-      res.json({ ok: true, message: "Test email sent successfully" });
-    });
-  } catch (e) {
-    res.json({ ok: false, message: "Email module not configured. Set SMTP environment variables." });
+  if (!mailer.isConfigured()) {
+    return res.json({ ok: false, message: "Email is not configured. Set SMTP_HOST, SMTP_USER, SMTP_PASS and ALERT_EMAIL in .env." });
   }
+  mailer.sendTestEmail((err) => {
+    if (err) return res.status(500).json({ error: "Email failed: " + err.message });
+    res.json({ ok: true, message: "Test email sent successfully" });
+  });
 });
 
 // ── Global error handler ──────────────────────────────────────────────────────
@@ -1559,45 +1616,6 @@ module.exports = app;
 
 function roundMoney(value) {
   return Math.round((Number(value || 0) + Number.EPSILON) * 100) / 100;
-}
-
-function generateInvoiceNo(callback) {
-  const tag = invoiceDateTag(new Date());
-  db.get(
-    `SELECT COUNT(*) + 1 as next FROM sales WHERE invoice_no LIKE ?`,
-    [`INV-${tag}-%`],
-    (err, row) => {
-      if (err) return callback(err);
-      const counter = String(row ? row.next : 1).padStart(4, "0");
-      callback(null, `INV-${tag}-${counter}`);
-    }
-  );
-}
-
-function generatePONumber(callback) {
-  const tag = invoiceDateTag(new Date());
-  db.get(
-    `SELECT COUNT(*) + 1 as next FROM purchase_orders WHERE po_number LIKE ?`,
-    [`PO-${tag}-%`],
-    (err, row) => {
-      if (err) return callback(err);
-      const counter = String(row ? row.next : 1).padStart(4, "0");
-      callback(null, `PO-${tag}-${counter}`);
-    }
-  );
-}
-
-function generateReturnNo(callback) {
-  const tag = invoiceDateTag(new Date());
-  db.get(
-    `SELECT COUNT(*) + 1 as next FROM returns WHERE return_no LIKE ?`,
-    [`RET-${tag}-%`],
-    (err, row) => {
-      if (err) return callback(err);
-      const counter = String(row ? row.next : 1).padStart(4, "0");
-      callback(null, `RET-${tag}-${counter}`);
-    }
-  );
 }
 
 function invoiceDateTag(dateValue) {
@@ -1639,11 +1657,8 @@ function checkLowStockAlert(productId) {
     (err, row) => {
       if (err || !row) return;
       if (row.stockQty <= row.threshold) {
-        try {
-          const mailer = require("./mailer");
+        if (mailer.isConfigured()) {
           mailer.sendLowStockAlert([{ name: row.name, stockQty: row.stockQty, threshold: row.threshold }]);
-        } catch (e) {
-          // Mailer not configured, ignore
         }
       }
     }

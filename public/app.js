@@ -140,6 +140,9 @@
 
     // ── Exposed functions ─────────────────────────────────────────────────────
     vm.login = login;
+    vm.setupOwner = setupOwner;
+    vm.needsSetup = false;
+    vm.setupForm = { fullName: "", email: "", username: "", password: "" };
     vm.logout = logout;
     vm.goTo = goTo;
     vm.canAdmin = canAdmin;
@@ -214,6 +217,8 @@
 
     // Settings
     vm.updateSettings = updateSettings;
+    vm.sendTestEmail = sendTestEmail;
+    vm.readImportFile = readImportFile;
     vm.loadSampleData = loadSampleData;
     vm.exportData = exportData;
     vm.importData = importData;
@@ -243,6 +248,7 @@
     }
 
     // Try restoring session from localStorage
+    checkSetupStatus();
     var savedToken = $window.localStorage.getItem("jwt_token");
     var savedUser = $window.localStorage.getItem("jwt_user");
     if (savedToken && savedUser) {
@@ -283,6 +289,45 @@
           vm.loginError = (err && err.data && err.data.error) ? err.data.error : "Login failed. Please try again.";
         })
         .finally(function () { vm.loginLoading = false; });
+    }
+
+    function checkSetupStatus() {
+      $http.get("/api/auth/setup-status")
+        .then(function (res) { vm.needsSetup = !!(res.data && res.data.needsSetup); })
+        .catch(angular.noop);
+    }
+
+    function setupOwner() {
+      vm.loginError = "";
+      var f = vm.setupForm;
+      var payload = {
+        fullName: (f.fullName || "").trim(),
+        email: (f.email || "").trim(),
+        username: (f.username || "").trim(),
+        password: f.password || ""
+      };
+      if (!payload.fullName || !payload.email || !payload.username || !payload.password) {
+        vm.loginError = "All fields are required.";
+        return;
+      }
+      if (payload.password.length < 6) {
+        vm.loginError = "Password must be at least 6 characters.";
+        return;
+      }
+      vm.loginLoading = true;
+      $http.post("/api/auth/register", payload)
+        .then(function () {
+          vm.needsSetup = false;
+          vm.loginForm = { username: payload.username, password: payload.password };
+          vm.setupForm = { fullName: "", email: "", username: "", password: "" };
+          vm.loginLoading = false;
+          login();
+        })
+        .catch(function (err) {
+          vm.loginLoading = false;
+          vm.loginError = (err && err.data && err.data.error) ? err.data.error : "Could not create the account.";
+          checkSetupStatus();
+        });
     }
 
     function logout() {
@@ -1089,6 +1134,31 @@
       }, 350);
     }
 
+    function sendTestEmail() {
+      clearMessage();
+      $http.post("/api/settings/test-email")
+        .then(function (res) {
+          var d = res.data || {};
+          if (d.ok) showSuccess(d.message || "Test email sent.");
+          else showError(d.message || "Email is not configured.");
+        })
+        .catch(function (err) { showError(getError(err, "Email failed.")); });
+    }
+
+    function readImportFile(input) {
+      var file = input && input.files && input.files[0];
+      if (!file) return;
+      var reader = new $window.FileReader();
+      reader.onload = function () {
+        $timeout(function () {
+          vm.importPayload = String(reader.result || "");
+          showSuccess("File loaded. Click \"Import Data\" to restore it.");
+        });
+        input.value = "";
+      };
+      reader.readAsText(file);
+    }
+
     function loadSampleData() {
       if (!$window.confirm("This will overwrite all existing data. Continue?")) return;
       vm.loading = true;
@@ -1122,12 +1192,16 @@
         var parsed = JSON.parse(vm.importPayload);
         vm.loading = true;
         $http.post("/api/import", parsed, { headers: { "x-confirm": "yes" } })
-          .then(function () {
+          .then(function (res) {
             vm.importPayload = "";
-            showSuccess("Data imported successfully.");
+            var c = (res.data && res.data.counts) || {};
+            var msg = "Data imported: " + (c.products || 0) + " products, " + (c.sales || 0) + " sales, " +
+              (c.customers || 0) + " customers, " + (c.suppliers || 0) + " suppliers.";
+            if (c.skipped) msg += " " + c.skipped + " invalid rows skipped.";
+            showSuccess(msg);
             loadState();
           })
-          .catch(function () { showError("Import failed. Check server logs."); })
+          .catch(function (err) { showError(getError(err, "Import failed.")); })
           .finally(function () { vm.loading = false; });
       } catch (e) {
         showError("Invalid JSON. Please verify the backup format.");
